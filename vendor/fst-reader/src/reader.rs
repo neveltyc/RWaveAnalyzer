@@ -223,11 +223,11 @@ impl<R: BufRead + Seek> FstReader<R> {
     }
 
     /// Read signal values for a specific time interval.
-    pub fn read_signals(
+    pub fn read_signals<E>(
         &mut self,
         filter: &FstFilter,
-        callback: impl FnMut(u64, FstSignalHandle, FstSignalValue),
-    ) -> Result<()> {
+        callback: impl FnMut(u64, FstSignalHandle, FstSignalValue) -> std::result::Result<(), E>,
+    ) -> ReadSignalsResult<E> {
         // convert user filters
         let signal_count = self.meta.signals.len();
         // The include-mask is indexed by `FstSignalHandle::get_index()`. Its
@@ -242,7 +242,7 @@ impl<R: BufRead + Seek> FstReader<R> {
         // store *without* bounds-checking, so this sizing IS the safety
         // mechanism — there is no separate guard at the lookup site. Every
         // handle index later passed to `is_set` must stay within `mask_size`.
-        // (Local patch over fst-reader 0.16.6, which crashes on these files.)
+        // (Local patch over fst-reader 0.17.1, which crashes on these files.)
         let mut mask_size = signal_count.max(self.meta.header.max_var_id_code as usize);
         if let Some(signals) = &filter.include {
             for sig in signals {
@@ -344,12 +344,12 @@ fn read_hierarchy(
     Ok(())
 }
 
-fn read_signals(
+fn read_signals<E>(
     input: &mut (impl Read + Seek),
     meta: &MetaData,
     filter: &DataFilter,
-    mut callback: impl FnMut(u64, FstSignalHandle, FstSignalValue),
-) -> Result<()> {
+    mut callback: impl FnMut(u64, FstSignalHandle, FstSignalValue) -> std::result::Result<(), E>,
+) -> ReadSignalsResult<E> {
     let mut reader = DataReader {
         input,
         meta,
@@ -513,7 +513,7 @@ impl<R: Read + Seek> HeaderReader<R> {
 
                 // NVC has duplicate time entries at the end of a block sometimes
                 let last = *time_chain.last().unwrap();
-                let second_last = time_chain.iter().rev().skip(1).next().cloned();
+                let second_last = time_chain.iter().rev().nth(1).cloned();
                 if let Some(second_last) = second_last
                     && last == second_last
                 {
@@ -680,14 +680,24 @@ impl<R: Read + Seek> HeaderReader<R> {
     }
 }
 
-struct DataReader<'a, R: Read + Seek, F: FnMut(u64, FstSignalHandle, FstSignalValue)> {
+struct DataReader<
+    'a,
+    R: Read + Seek,
+    E,
+    F: FnMut(u64, FstSignalHandle, FstSignalValue) -> std::result::Result<(), E>,
+> {
     input: &'a mut R,
     meta: &'a MetaData,
     filter: &'a DataFilter,
     callback: &'a mut F,
 }
 
-impl<R: Read + Seek, F: FnMut(u64, FstSignalHandle, FstSignalValue)> DataReader<'_, R, F> {
+impl<
+    R: Read + Seek,
+    E,
+    F: FnMut(u64, FstSignalHandle, FstSignalValue) -> std::result::Result<(), E>,
+> DataReader<'_, R, E, F>
+{
     fn read_value_changes(
         &mut self,
         section_kind: DataSectionKind,
@@ -695,7 +705,7 @@ impl<R: Read + Seek, F: FnMut(u64, FstSignalHandle, FstSignalValue)> DataReader<
         section_length: u64,
         time_section_length: u64,
         time_table: &[u64],
-    ) -> Result<()> {
+    ) -> ReadSignalsResult<E> {
         let (max_handle, _) = read_variant_u64(&mut self.input)?;
         let vc_start = self.input.stream_position()?;
         let packtpe = ValueChangePackType::from_u8(read_u8(&mut self.input)?);
@@ -716,9 +726,10 @@ impl<R: Read + Seek, F: FnMut(u64, FstSignalHandle, FstSignalValue)> DataReader<
         let mut scatter_pointer = vec![0u32; max_handle as usize];
         let mut tc_head = vec![0u32; std::cmp::max(1, time_table.len())];
 
-        for entry in signal_offsets.iter() {
-            // is the signal supposed to be included?
-            if self.filter.signals.is_set(entry.signal_idx) {
+        // Iterate only the signals we actually want rather than scanning all max_handle entries.
+        // For 1M signals loading 10, this is ~100,000x fewer offset table lookups per section.
+        for signal_idx in self.filter.signals.iter_set_indices() {
+            if let Some(entry) = signal_offsets.get_entry(signal_idx) {
                 // read all signal values
                 self.input.seek(SeekFrom::Start(vc_start + entry.offset))?;
                 let mut bytes =
@@ -771,35 +782,38 @@ impl<R: Read + Seek, F: FnMut(u64, FstSignalHandle, FstSignalValue)> DataReader<
                     1 => {
                         let value = one_bit_signal_value_to_char(vli);
                         let value_buf = [value];
-                        (self.callback)(*time, signal_handle, FstSignalValue::String(&value_buf));
+                        (self.callback)(*time, signal_handle, FstSignalValue::String(&value_buf))
+                            .map_err(ReadSignalsError::CallbackError)?;
                         0 // no additional bytes consumed
                     }
                     0 => {
                         let (len, skiplen2) = read_variant_u32(&mut mu_slice)?;
                         let value = mu_slice.get(..len as usize).ok_or_else(eof_error)?;
-                        (self.callback)(*time, signal_handle, FstSignalValue::String(value));
+                        (self.callback)(*time, signal_handle, FstSignalValue::String(value))
+                            .map_err(ReadSignalsError::CallbackError)?;
                         len + skiplen2
                     }
                     len => {
                         let signal_len = len as usize;
+                        let (mut value, len) = if (vli & 1) == 0 {
+                            // if bit0 is zero -> 2-state
+                            let read_len = signal_len.div_ceil(8);
+                            let bytes = mu_slice.get(..read_len).ok_or_else(eof_error)?;
+                            multi_bit_digital_signal_to_chars(bytes, signal_len, &mut buffer);
+                            (buffer.as_slice(), read_len as u32)
+                        } else {
+                            let value = mu_slice.get(..signal_len).ok_or_else(eof_error)?;
+                            (value, len)
+                        };
                         if !self.meta.signals[signal_id].is_real() {
-                            let (value, len) = if (vli & 1) == 0 {
-                                // if bit0 is zero -> 2-state
-                                let read_len = signal_len.div_ceil(8);
-                                let bytes = mu_slice.get(..read_len).ok_or_else(eof_error)?;
-                                multi_bit_digital_signal_to_chars(bytes, signal_len, &mut buffer);
-                                (buffer.as_slice(), read_len as u32)
-                            } else {
-                                let value = mu_slice.get(..signal_len).ok_or_else(eof_error)?;
-                                (value, len)
-                            };
-                            (self.callback)(*time, signal_handle, FstSignalValue::String(value));
+                            (self.callback)(*time, signal_handle, FstSignalValue::String(value))
+                                .map_err(ReadSignalsError::CallbackError)?;
                             len
                         } else {
-                            assert_eq!(vli & 1, 1, "TODO: implement support for rare packed case");
-                            let value = read_f64(&mut mu_slice, self.meta.float_endian)?;
-                            (self.callback)(*time, signal_handle, FstSignalValue::Real(value));
-                            8
+                            let value = read_f64(&mut value, self.meta.float_endian)?;
+                            (self.callback)(*time, signal_handle, FstSignalValue::Real(value))
+                                .map_err(ReadSignalsError::CallbackError)?;
+                            len
                         }
                     }
                 };
@@ -832,7 +846,7 @@ impl<R: Read + Seek, F: FnMut(u64, FstSignalHandle, FstSignalValue)> DataReader<
         Ok(())
     }
 
-    fn read(&mut self) -> Result<()> {
+    fn read(&mut self) -> ReadSignalsResult<E> {
         let sections = self.meta.data_sections.clone();
         // filter out any sections which are not in our time window
         let relevant_sections = sections

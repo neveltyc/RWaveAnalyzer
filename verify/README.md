@@ -24,7 +24,7 @@ count is not pinned here.
 
 | dir | how it was made | who consumes it |
 |---|---|---|
-| `fixtures/` | hand-crafted small VCDs (≤1 KB) targeting one edge case each: bus ranges, escaped identifiers, search predicate fodder, handshake protocol, a minimal baseline | spare edge-case stimulus, kept for ad-hoc checks and future integration tests |
+| `fixtures/` | hand-crafted small VCDs (≤1 KB) targeting one edge case each: bus ranges, escaped identifiers, search predicate fodder, handshake protocol, a minimal baseline; `packed_real`, `malformed_bitvec` and `verilator_2d_array` are FSTs from the wellen and fst-reader test suites (BSD-3-Clause) | spare edge-case stimulus, kept for ad-hoc checks and future integration tests |
 | `stimulus/` | iverilog-generated VCD+FST pairs from `stimulus_src/`; `$date`/`$version` blocks are normalized at generation so committed bytes are host-independent | `run.sh` (smoke + VCD/FST parity) |
 | `stimulus_src/` | the SystemVerilog testbenches behind `stimulus/`. Five designs, each isolating one source of subtle behavior: `counter_fsm` (params and statics), `handshake_proto` (search-friendly valid/ready), `hier_deep` (nested scopes), `real_event` (non-logic value kinds), `xz_tristate` (4-state x/z handling) | `scripts/gen-stimulus.sh` reproduces `stimulus/` from these |
 

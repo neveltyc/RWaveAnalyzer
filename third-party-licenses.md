@@ -15,7 +15,7 @@ rwave's own code is **not** covered by this file — see [`LICENSE`](LICENSE) (M
 | `crossbeam-utils` | 0.8.21 | MIT OR Apache-2.0 |
 | `either` | 1.16.0 | MIT OR Apache-2.0 |
 | `equivalent` | 1.0.2 | Apache-2.0 OR MIT |
-| `fst-reader` | 0.16.6 | BSD-3-Clause |
+| `fst-reader` | 0.17.1 | BSD-3-Clause |
 | `hashbrown` | 0.17.1 | MIT OR Apache-2.0 |
 | `indexmap` | 2.14.0 | Apache-2.0 OR MIT |
 | `leb128` | 0.2.6 | MIT OR Apache-2.0 |
@@ -42,7 +42,7 @@ rwave's own code is **not** covered by this file — see [`LICENSE`](LICENSE) (M
 | `toml_parser` | 1.1.2+spec-1.1.0 | MIT OR Apache-2.0 |
 | `twox-hash` | 2.1.2 | MIT |
 | `unicode-ident` | 1.0.24 | (MIT OR Apache-2.0) AND Unicode-3.0 |
-| `wellen` | 0.23.0 | BSD-3-Clause |
+| `wellen` | 0.25.7 | BSD-3-Clause |
 | `windows-link` | 0.2.1 | MIT OR Apache-2.0 |
 | `winnow` | 1.0.3 | MIT |
 
@@ -627,7 +627,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### LICENSE — applies to: `fst-reader` 0.16.6
+### LICENSE — applies to: `fst-reader` 0.17.1
 
 ```
 BSD 3-Clause License
@@ -1891,7 +1891,7 @@ dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
 ```
 
-### LICENSE — applies to: `wellen` 0.23.0
+### LICENSE — applies to: `wellen` 0.25.7
 
 ```
 BSD 3-Clause License

@@ -1,4 +1,4 @@
-# Vendored from fst-reader 0.16.6 (BSD-3-Clause, Kevin Laeufer).
+# Vendored from fst-reader 0.17.1 (BSD-3-Clause, Kevin Laeufer).
 # Local patch: fix an out-of-bounds panic in FstReader::read_signals where the
 # signal bitmask was sized by signals.len() instead of the max signal handle,
 # crashing on FSTs that use aliased/sparse handles (e.g. VCS output). See
@@ -8,7 +8,7 @@
 [package]
 edition = "2024"
 name = "fst-reader"
-version = "0.16.6"
+version = "0.17.1"
 authors = ["Kevin Laeufer <laeufer@cornell.edu>"]
 description = "FST wavedump format reader implemented in safe Rust. Formerly known as fst-native."
 homepage = "https://github.com/ekiwi/fst-reader"

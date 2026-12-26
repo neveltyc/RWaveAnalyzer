@@ -464,6 +464,43 @@ impl BitMask {
         let (word_idx, bit_idx) = Self::word_and_bit_index(index);
         (self.inner[word_idx] >> bit_idx) & 1 == 1
     }
+
+    /// Iterate over the indices of all set bits, using word-at-a-time
+    /// `trailing_zeros` to skip over empty words in O(words) rather than O(bits).
+    pub(crate) fn iter_set_indices(&self) -> BitMaskSetIter<'_> {
+        BitMaskSetIter {
+            words: &self.inner,
+            word_idx: 0,
+            current_word: self.inner.first().copied().unwrap_or(0),
+        }
+    }
+}
+
+pub(crate) struct BitMaskSetIter<'a> {
+    words: &'a [BitMaskWord],
+    word_idx: usize,
+    current_word: BitMaskWord,
+}
+
+impl Iterator for BitMaskSetIter<'_> {
+    type Item = usize;
+
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        // Skip over fully-zero words.
+        while self.current_word == 0 {
+            self.word_idx += 1;
+            if self.word_idx >= self.words.len() {
+                return None;
+            }
+            self.current_word = self.words[self.word_idx];
+        }
+        // LSB of current_word is the next set bit.
+        let bit = self.current_word.trailing_zeros() as usize;
+        // Clear that bit so the next call advances past it.
+        self.current_word &= self.current_word - 1;
+        Some(self.word_idx * BitMaskWord::BITS as usize + bit)
+    }
 }
 
 pub(crate) struct DataFilter {
@@ -510,10 +547,52 @@ impl DataSectionKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::proptest;
+    use std::collections::HashSet;
 
     #[test]
     fn test_sizes() {
         // 1-bit to distinguish between real and bitvec + length
         assert_eq!(std::mem::size_of::<SignalInfo>(), 4);
+    }
+
+    fn do_test_bit_set(indices: Vec<usize>, length: usize) {
+        // clamp indices
+        let indices: Vec<_> = indices.into_iter().map(|i| i % length).collect();
+        let mut rust_set = HashSet::<usize>::default();
+        let mut our_set = BitMask::repeat(false, length);
+
+        // write to sets
+        for &index in &indices {
+            rust_set.insert(index);
+            our_set.set(index, true);
+        }
+
+        // check sets
+        for idx in 0..length {
+            let in_rust_set = rust_set.contains(&idx);
+            let in_out_set = our_set.is_set(idx);
+            assert_eq!(in_rust_set, in_out_set);
+        }
+
+        // test our iterator
+        for idx in our_set.iter_set_indices() {
+            assert!(rust_set.contains(&idx));
+        }
+        let mut dedup_indices = indices.clone();
+        dedup_indices.sort();
+        dedup_indices.dedup();
+        assert_eq!(dedup_indices.len(), our_set.iter_set_indices().count());
+
+        // the iterator should be ordered
+        let iter_indices: Vec<_> = our_set.iter_set_indices().collect();
+        assert_eq!(iter_indices, dedup_indices);
+    }
+
+    proptest! {
+        #[test]
+        fn test_prop_bit_set(indices: Vec<usize>, length: u16) {
+            do_test_bit_set(indices, length as usize);
+        }
     }
 }
