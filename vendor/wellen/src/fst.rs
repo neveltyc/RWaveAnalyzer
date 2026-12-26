@@ -7,7 +7,7 @@ use crate::hierarchy::*;
 use crate::signal::{
     FixedWidthEncoding, Signal, SignalSource, SignalSourceImplementation, States, TimeTableIdx,
 };
-use crate::stream::{Filter, StreamEncoder};
+use crate::stream::{Filter, StreamEncoder, StreamError, StreamResult};
 use crate::wavemem::{check_if_changed_and_truncate, write_n_state_from_ascii};
 use crate::{FileFormat, LoadOptions, SignalValueRef, Time, TimeTable, WellenError};
 use fst_reader::*;
@@ -115,6 +115,8 @@ impl<R: BufRead + Seek + Sync + Send> SignalSourceImplementation for FstWaveData
             debug_assert_eq!(*index_and_time.1, time);
             let signal_pos = idx_to_pos[&handle.get_index()];
             signals[signal_pos].add_change(time_idx, &handle, &value);
+            // TODO: propagate failures in `add_change`
+            Ok::<(), ()>(())
         };
 
         self.reader.read_signals(&filter, callback).unwrap();
@@ -184,18 +186,17 @@ impl SignalWriter {
                     self.time_indices.push(time_idx);
                 }
                 SignalEncoding::BitVector(bits) => {
-                    debug_assert_eq!(
-                        value.len(),
-                        bits as usize,
-                        "{}",
-                        String::from_utf8_lossy(value)
-                    );
-                    let local_encoding = States::from_ascii(value).unwrap_or_else(|| {
-                        panic!(
-                            "Unexpected signal value: {}",
-                            String::from_utf8_lossy(value)
-                        )
-                    });
+                    // Some writers store values that are not a bit string of the declared width,
+                    // e.g., the raw bytes of an f64 for a `real` parameter declared as 64 bits.
+                    // We treat these as unknown (all `x`) instead of panicking.
+                    let unknown;
+                    let (value, local_encoding): (&[u8], States) = match States::from_ascii(value) {
+                        Some(states) if value.len() == bits as usize => (value, states),
+                        _ => {
+                            unknown = vec![b'x'; bits as usize];
+                            (&unknown, States::Four)
+                        }
+                    };
 
                     let signal_states = States::join(self.max_states, local_encoding);
                     if signal_states != self.max_states {
@@ -228,14 +229,14 @@ impl SignalWriter {
                             write_n_state_from_ascii(
                                 local_encoding,
                                 value,
-                                &mut self.data_bytes,
+                                |data| self.data_bytes.push(data),
                                 None,
                             );
                         } else {
                             write_n_state_from_ascii(
                                 local_encoding,
                                 value,
-                                &mut self.data_bytes,
+                                |data| self.data_bytes.push(data),
                                 Some(meta_data),
                             );
                         }
@@ -247,7 +248,12 @@ impl SignalWriter {
                         } else {
                             push_zeros(&mut self.data_bytes, len - local_len - 1);
                         }
-                        write_n_state_from_ascii(local_encoding, value, &mut self.data_bytes, None);
+                        write_n_state_from_ascii(
+                            local_encoding,
+                            value,
+                            |data| self.data_bytes.push(data),
+                            None,
+                        );
                     }
 
                     let bytes_per_entry = get_bytes_per_entry(len, has_meta);
@@ -811,11 +817,15 @@ fn fst_array_type_to_pack_info(t: FstArrayType) -> Option<ScopePackInfo> {
 
 // FST Streaming
 
-pub fn stream_body<R: BufRead + Seek, C: FnMut(Time, SignalRef, SignalValueRef<'_>)>(
+pub fn stream_body<
+    R: BufRead + Seek,
+    C: FnMut(Time, SignalRef, SignalValueRef<'_>) -> std::result::Result<(), E>,
+    E,
+>(
     data: &mut ReadBodyContinuation<R>,
-    mut enc: StreamEncoder<C>,
+    mut enc: StreamEncoder<C, E>,
     filter: &Filter,
-) -> Result<()> {
+) -> StreamResult<E> {
     let reader = &mut data.0;
 
     // convert wellen to FST filter
@@ -834,10 +844,15 @@ pub fn stream_body<R: BufRead + Seek, C: FnMut(Time, SignalRef, SignalValueRef<'
     // map fst callback to wellen callback
     let fst_callback = |time: u64, handle: FstSignalHandle, value: FstSignalValue| {
         let signal_id = handle.get_index() as u64;
-        enc.fst_value_change(time, signal_id, &value);
+        enc.fst_value_change(time, signal_id, &value)
     };
 
-    reader.read_signals(&fst_filter, fst_callback)?;
+    reader
+        .read_signals(&fst_filter, fst_callback)
+        .map_err(|e| match e {
+            ReadSignalsError::ReadError(r) => WellenError::from(r).into(),
+            ReadSignalsError::CallbackError(e) => StreamError::Callback(e),
+        })?;
     enc.finish();
 
     Ok(())

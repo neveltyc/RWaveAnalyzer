@@ -2,7 +2,7 @@
 # released under the MIT License (see LICENSE)
 #
 # This workspace bundles the `wellen` waveform-parsing library (BSD-3-Clause,
-# Kevin Laeufer) under vendor/wellen, pinned to version 0.23.0. The
+# Kevin Laeufer) under vendor/wellen, pinned to version 0.25.7. The
 # [workspace.package] and [workspace.dependencies] tables below reproduce the
 # values that wellen's own workspace manifest provides, so the vendored crate
 # manifest can stay byte-for-byte identical to upstream.
@@ -13,7 +13,7 @@ members = ["crates/rwave", "vendor/wellen", "vendor/fst-reader"]
 default-members = ["crates/rwave"]
 
 [workspace.package]
-version = "0.23.0"
+version = "0.25.7"
 edition = "2024"
 rust-version = "1.90.0"
 authors = ["Kevin Laeufer <laeufer@berkeley.edu>"]

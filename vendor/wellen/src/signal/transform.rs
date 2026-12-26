@@ -22,7 +22,7 @@ fn transform_bv_signal(
     out_width: u32,
     inputs: &[&Signal],
 ) -> Signal {
-    let max_states = inputs
+    let mut max_states = inputs
         .iter()
         .map(|i| {
             i.max_states()
@@ -30,73 +30,34 @@ fn transform_bv_signal(
         })
         .reduce(States::join)
         .unwrap();
+    // rwave patch: every input is walked from its own first change. Until then
+    // its bits are x, which takes a four-state output.
+    let start = inputs.iter().flat_map(|i| i.time_indices.first()).min();
+    if inputs.iter().any(|i| i.time_indices.first() != start) {
+        max_states = States::join(max_states, States::Four);
+    }
     let mut out = BitVectorBuilder::new(max_states, out_width);
-    // iteration - todo: split into its own function
-    let mut time = inputs
+    // per input: the position of its next change and its current value
+    let mut next = vec![0usize; inputs.len()];
+    let mut values: Vec<Option<BitVecRef>> = vec![None; inputs.len()];
+
+    while let Some(&time) = inputs
         .iter()
-        .map(|i| i.time_indices.first().cloned().unwrap_or(0))
+        .zip(next.iter())
+        .flat_map(|(i, n)| i.time_indices.get(*n))
         .min()
-        .unwrap_or(0);
-    let mut offsets: Vec<Option<u32>> = inputs
-        .iter()
-        .map(|i| {
-            for (ii, i_time) in i.time_indices.iter().enumerate() {
-                if *i_time > time {
-                    return if ii > 0 {
-                        Some(i.time_indices[ii - 1])
-                    } else {
-                        None
-                    };
-                }
+    {
+        for ((i, n), value) in inputs.iter().zip(next.iter_mut()).zip(values.iter_mut()) {
+            // we only advance the signals which change at this time
+            if i.time_indices.get(*n) == Some(&time) {
+                *value = Some(i.data.get_value_at(*n).as_bit_vec().unwrap());
+                *n += 1;
             }
-            i.time_indices
-                .first()
-                .and_then(|first| if *first == time { Some(0) } else { None })
-        })
-        .collect();
-    let mut values: Vec<Option<BitVecRef>> = inputs
-        .iter()
-        .zip(offsets.iter())
-        .map(|(i, offset)| {
-            offset.map(|o| {
-                let value = i.data.get_value_at(o as usize);
-
-                value.as_bit_vec().unwrap()
-            })
-        })
-        .collect();
-
-    while !offsets.iter().all(|o| o.is_none()) {
-        out.add_change(time, (&transform.on_change(&values)).into());
-
-        // more iteration logic
-        let maybe_next_time = inputs
-            .iter()
-            .zip(offsets.iter())
-            // find the next time index
-            .flat_map(|(i, offset)| offset.and_then(|o| i.time_indices.get(o as usize + 1)))
-            // pick the smallest
-            .min();
-        if let Some(next_time) = maybe_next_time {
-            for ((i, offset), value) in inputs.iter().zip(offsets.iter_mut()).zip(values.iter_mut())
-            {
-                // we only advance the signals which have a matching next time
-                if let Some(o) = *offset {
-                    let next_o = o + 1;
-                    if i.time_indices.get(next_o as usize) == Some(next_time) {
-                        *offset = Some(next_o);
-                        let any_value = i.data.get_value_at(next_o as usize);
-                        *value = Some(any_value.as_bit_vec().unwrap());
-                    }
-                }
-            }
-            time = *next_time;
-        } else {
-            break; // done
         }
+        out.add_change(time, (&transform.on_change(&values)).into());
     }
 
-    out.finish(SignalRef::derived_max())
+    out.finish(SignalRef::MAX)
 }
 
 /// Captures a signal which is derived from other bit-vector signals by slice and concat operations.
@@ -215,7 +176,8 @@ impl DerivedBitVecSignal {
     pub fn on_change(&self, values: &[Option<BitVecRef<'_>>]) -> BitVecValue {
         let max_states = values
             .iter()
-            .flat_map(|v| v.map(|v| v.states()))
+            // rwave patch: a missing value is written as X, which needs four states
+            .map(|v| v.map_or(States::Four, |v| v.states()))
             .reduce(States::join)
             .unwrap();
         let mut out = BitVecValue::zero(max_states, self.width);

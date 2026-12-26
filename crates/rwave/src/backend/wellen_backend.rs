@@ -26,26 +26,12 @@ use super::{
 };
 use crate::format::ValueKind;
 
-/// Marks a [`BackendSid`] holding a derived wellen signal. wellen flags these
-/// in `SignalRef`'s top bit, which `SignalRef::index()` strips, so a derived
-/// ref (a bit-exploded bus wellen reassembled, a GHW slice) and the ground
-/// signal of the same index would otherwise share one sid.
-const DERIVED_SID: usize = 1 << (usize::BITS - 1);
-
 fn sid_of(r: SignalRef) -> BackendSid {
-    if r.is_derived_signal() {
-        BackendSid(r.index() | DERIVED_SID)
-    } else {
-        BackendSid(r.index())
-    }
+    BackendSid(r.index())
 }
 
 fn ref_of(s: BackendSid) -> Option<SignalRef> {
-    if s.0 & DERIVED_SID != 0 {
-        SignalRef::derived_from_index(s.0 & !DERIVED_SID)
-    } else {
-        SignalRef::from_index(s.0)
-    }
+    SignalRef::from_index(s.0)
 }
 
 /// Lazily created windowed FST reader (see [`WaveformBackend::load_traces_windowed`]).
@@ -167,10 +153,12 @@ impl WaveformBackend for WellenBackend {
 
     fn var_decls(&self) -> Vec<VarDecl> {
         let h = self.hierarchy();
-        let vars = h.all_vars();
-        let (lo, _) = vars.size_hint();
-        let mut out = Vec::with_capacity(lo);
-        for var in h.all_vars() {
+        // wellen walks the scope tree children-first; a var's index is its
+        // place in the file, which is the order this table keeps.
+        let mut refs: Vec<_> = h.all_vars().collect();
+        refs.sort_unstable_by_key(|r| r.index());
+        let mut out = Vec::with_capacity(refs.len());
+        for var in refs.into_iter().map(|r| &h[r]) {
             let (type_str, kind) = vartype_to_str_kind(var.var_type());
             // `full_name` walks the scope tree and allocates; compute it ONCE and
             // derive both the display path and the parent-scope path from it,
@@ -257,19 +245,20 @@ impl WaveformBackend for WellenBackend {
             return self.load_traces(sids);
         }
         // Resolve each sid to an FST handle plus payload kind. Anything the
-        // windowed reader cannot serve exactly — derived signals (which FST
-        // hierarchies never produce) or unknown handles — routes the whole
-        // request to the full decode, which is always a correct answer.
+        // windowed reader cannot serve exactly — derived signals (a bus dumped
+        // one bit per var has no handle of its own) or unknown handles —
+        // routes the whole request to the full decode, which is always a
+        // correct answer.
         let mut slots: Vec<(usize, WinKind)> = Vec::with_capacity(sids.len());
         for s in sids {
             let kind = ref_of(*s)
-                .filter(|r| !r.is_derived_signal())
+                .filter(|r| !self.hierarchy().is_derived_signal(*r))
                 .and_then(|r| self.hierarchy().get_signal_tpe(r))
                 .map(|enc| match enc {
                     SignalEncoding::String => WinKind::Str,
                     SignalEncoding::Real => WinKind::Real,
                     SignalEncoding::BitVector(0) => WinKind::Event,
-                    SignalEncoding::BitVector(_) => WinKind::Bits,
+                    SignalEncoding::BitVector(w) => WinKind::Bits(w),
                 });
             match kind {
                 Some(k) => slots.push((s.0, k)),
@@ -590,6 +579,9 @@ mod windowed_fst_tests {
             "verify/fixtures/escaped_trace.fst",
             "verify/fixtures/handshake_trace.fst",
             "verify/fixtures/search_trace.fst",
+            "verify/fixtures/packed_real.fst",
+            "verify/fixtures/malformed_bitvec.fst",
+            "verify/fixtures/verilator_2d_array.fst",
             "verify/stimulus/counter_fsm.fst",
             "verify/stimulus/handshake_proto.fst",
             "verify/stimulus/hier_deep.fst",

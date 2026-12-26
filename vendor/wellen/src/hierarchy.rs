@@ -3,10 +3,10 @@
 // released under BSD 3-Clause License
 // author: Kevin Laeufer <laeufer@cornell.edu>
 
-use crate::FileFormat;
 use crate::fst::{Attribute, parse_var_attributes};
 use crate::signal::DerivedBitVecSignal;
 use crate::vcd::{ScopeNames, parse_name};
+use crate::{FileFormat, States, VERSION};
 use indexmap::IndexSet;
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use std::fmt::{Debug, Formatter};
@@ -290,52 +290,21 @@ impl VarIndex {
 #[cfg_attr(feature = "serde1", derive(serde::Serialize, serde::Deserialize))]
 pub struct SignalRef(NonZeroU32);
 
-/// The upper bit is used for indicating whether the signal is derived.
-const MAX_INDEX: usize = ((u32::MAX as usize) >> 2) - 1;
-const INDEX_MASK: u32 = u32::MAX >> 1;
-
 impl SignalRef {
     #[inline]
     pub fn from_index(index: usize) -> Option<Self> {
-        if index > MAX_INDEX {
-            None
-        } else {
-            Some(Self(NonZeroU32::new(index as u32 + 1).unwrap()))
-        }
-    }
-
-    #[inline]
-    pub fn derived_from_index(index: usize) -> Option<Self> {
-        if index > MAX_INDEX {
-            None
-        } else {
-            let value = (index as u32 + 1) | (1u32 << 31);
-            Some(Self(NonZeroU32::new(value).unwrap()))
-        }
-    }
-
-    /// Generates a dummy ID for a derived signal.
-    #[inline]
-    pub(crate) fn derived_max() -> Self {
-        Self::derived_from_index(MAX_INDEX).unwrap()
-    }
-
-    /// A derived signal does not actually exist in the original waveform trace.
-    #[inline]
-    pub fn is_derived_signal(&self) -> bool {
-        self.0.get() >> 31 == 1
+        // rwave patch: an index that does not fit (the u64::MAX an undeclared
+        // VCD id maps to) is None, not an overflow or another signal's ref.
+        let value = u32::try_from(index).ok()?.checked_add(1)?;
+        NonZeroU32::new(value).map(Self)
     }
 
     #[inline]
     pub fn index(&self) -> usize {
-        ((self.0.get() & INDEX_MASK) - 1) as usize
+        (self.0.get() - 1) as usize
     }
 
-    #[inline]
-    pub fn to_derived(&self) -> Self {
-        let value = self.0.get() | (1u32 << 31);
-        Self(NonZeroU32::new(value).unwrap())
-    }
+    pub const MAX: Self = Self(NonZeroU32::MAX);
 }
 
 /// Specifies how the underlying signal of a variable is encoded.
@@ -424,7 +393,7 @@ impl SignalInfo {
         match self.kind {
             SignalKind::None => None,
             SignalKind::Ground => SignalRef::from_index(index),
-            SignalKind::Derived => SignalRef::derived_from_index(index),
+            SignalKind::Derived => SignalRef::from_index(index),
         }
     }
 
@@ -503,7 +472,7 @@ pub struct Var {
     enum_type: Option<EnumTypeId>,
     vhdl_type_name: Option<HierarchyStringId>,
     parent: Option<ScopeRef>,
-    next: Option<ScopeOrVarRef>,
+    next: Option<ItemRef>,
 }
 
 const SCOPE_SEPARATOR: char = '.';
@@ -592,35 +561,95 @@ impl Var {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde1", derive(serde::Serialize, serde::Deserialize))]
-pub enum ScopeOrVarRef {
+pub enum ItemRef {
     Scope(ScopeRef),
     Var(VarRef),
 }
 
-impl ScopeOrVarRef {
-    pub fn deref<'a>(&self, h: &'a Hierarchy) -> ScopeOrVar<'a> {
+impl ItemRef {
+    pub fn deref<'a>(&self, h: &'a Hierarchy) -> Item<'a> {
         h.get_item(*self)
+    }
+
+    pub fn name<'a>(&self, h: &'a Hierarchy) -> &'a str {
+        h.get_item(*self).name(h)
     }
 }
 
-impl From<ScopeRef> for ScopeOrVarRef {
+impl From<ScopeRef> for ItemRef {
     fn from(value: ScopeRef) -> Self {
         Self::Scope(value)
     }
 }
 
-impl From<VarRef> for ScopeOrVarRef {
+impl TryFrom<ItemRef> for ScopeRef {
+    type Error = ();
+
+    fn try_from(value: ItemRef) -> Result<Self, Self::Error> {
+        match value {
+            ItemRef::Scope(s) => Ok(s),
+            ItemRef::Var(_) => Err(()),
+        }
+    }
+}
+
+impl From<VarRef> for ItemRef {
     fn from(value: VarRef) -> Self {
         Self::Var(value)
     }
 }
 
+impl TryFrom<ItemRef> for VarRef {
+    type Error = ();
+
+    fn try_from(value: ItemRef) -> Result<Self, Self::Error> {
+        match value {
+            ItemRef::Var(v) => Ok(v),
+            ItemRef::Scope(_) => Err(()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
-pub enum ScopeOrVar<'a> {
+pub enum Item<'a> {
     Scope(&'a Scope),
     Var(&'a Var),
+}
+
+impl<'a> Item<'a> {
+    #[inline]
+    pub fn name<'b>(&self, h: &'b Hierarchy) -> &'b str {
+        match self {
+            Item::Scope(s) => s.name(h),
+            Item::Var(v) => v.name(h),
+        }
+    }
+
+    #[inline]
+    fn child(&self) -> Option<ItemRef> {
+        match self {
+            Item::Scope(s) => s.child,
+            Item::Var(_) => None,
+        }
+    }
+
+    #[inline]
+    fn next(&self) -> Option<ItemRef> {
+        match self {
+            Item::Scope(s) => s.next,
+            Item::Var(v) => v.next,
+        }
+    }
+
+    #[inline]
+    fn parent(&self) -> Option<ScopeRef> {
+        match self {
+            Item::Scope(s) => s.parent,
+            Item::Var(v) => v.parent,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -633,9 +662,9 @@ pub struct Scope {
     pack: Option<ScopePackInfo>,
     declaration_source: Option<SourceLocId>,
     instance_source: Option<SourceLocId>,
-    child: Option<ScopeOrVarRef>,
+    child: Option<ItemRef>,
     parent: Option<ScopeRef>,
-    next: Option<ScopeOrVarRef>,
+    next: Option<ItemRef>,
 }
 
 impl Scope {
@@ -725,10 +754,7 @@ impl Scope {
         self.instance_source.map(|id| hierarchy.get_source_loc(id))
     }
 
-    pub fn items<'a>(
-        &'a self,
-        hierarchy: &'a Hierarchy,
-    ) -> impl Iterator<Item = ScopeOrVarRef> + 'a {
+    pub fn items<'a>(&'a self, hierarchy: &'a Hierarchy) -> impl Iterator<Item = ItemRef> + 'a {
         HierarchyItemIdIterator::new(hierarchy, self.child)
     }
 
@@ -739,16 +765,38 @@ impl Scope {
     pub fn scopes<'a>(&'a self, hierarchy: &'a Hierarchy) -> impl Iterator<Item = ScopeRef> + 'a {
         to_scope_ref_iterator(HierarchyItemIdIterator::new(hierarchy, self.child))
     }
+
+    pub fn all_items<'a>(&'a self, hierarchy: &'a Hierarchy) -> impl Iterator<Item = ItemRef> + 'a {
+        if let Some(child) = self.child {
+            let own_id = hierarchy.get_item(child).parent().unwrap();
+            HierarchyItemIdRecursiveIterator::new(hierarchy, Some(own_id))
+        } else {
+            HierarchyItemIdRecursiveIterator::empty(hierarchy)
+        }
+    }
+
+    /// Recursively iterates over all variables (at all levels below this scope).
+    pub fn all_vars<'a>(&'a self, hierarchy: &'a Hierarchy) -> impl Iterator<Item = VarRef> + 'a {
+        to_var_ref_iterator(self.all_items(hierarchy))
+    }
+
+    /// Recursively iterates over all scopes (at all levels below this scope).
+    pub fn all_scopes<'a>(
+        &'a self,
+        hierarchy: &'a Hierarchy,
+    ) -> impl Iterator<Item = ScopeRef> + 'a {
+        to_scope_ref_iterator(self.all_items(hierarchy))
+    }
 }
 
 struct HierarchyItemIdIterator<'a> {
     hierarchy: &'a Hierarchy,
-    item: Option<ScopeOrVarRef>,
+    item: Option<ItemRef>,
     is_first: bool,
 }
 
 impl<'a> HierarchyItemIdIterator<'a> {
-    fn new(hierarchy: &'a Hierarchy, item: Option<ScopeOrVarRef>) -> Self {
+    fn new(hierarchy: &'a Hierarchy, item: Option<ItemRef>) -> Self {
         Self {
             hierarchy,
             item,
@@ -756,16 +804,16 @@ impl<'a> HierarchyItemIdIterator<'a> {
         }
     }
 
-    fn get_next(&self, item: ScopeOrVarRef) -> Option<ScopeOrVarRef> {
+    fn get_next(&self, item: ItemRef) -> Option<ItemRef> {
         match self.hierarchy.get_item(item) {
-            ScopeOrVar::Scope(scope) => scope.next,
-            ScopeOrVar::Var(var) => var.next,
+            Item::Scope(scope) => scope.next,
+            Item::Var(var) => var.next,
         }
     }
 }
 
 impl Iterator for HierarchyItemIdIterator<'_> {
-    type Item = ScopeOrVarRef;
+    type Item = ItemRef;
 
     fn next(&mut self) -> Option<Self::Item> {
         match self.item {
@@ -784,20 +832,91 @@ impl Iterator for HierarchyItemIdIterator<'_> {
 }
 
 #[inline]
-fn to_var_ref_iterator(iter: impl Iterator<Item = ScopeOrVarRef>) -> impl Iterator<Item = VarRef> {
+fn to_var_ref_iterator(iter: impl Iterator<Item = ItemRef>) -> impl Iterator<Item = VarRef> {
     iter.flat_map(|i| match i {
-        ScopeOrVarRef::Scope(_) => None,
-        ScopeOrVarRef::Var(v) => Some(v),
+        ItemRef::Scope(_) => None,
+        ItemRef::Var(v) => Some(v),
     })
 }
 
-fn to_scope_ref_iterator(
-    iter: impl Iterator<Item = ScopeOrVarRef>,
-) -> impl Iterator<Item = ScopeRef> {
+fn to_scope_ref_iterator(iter: impl Iterator<Item = ItemRef>) -> impl Iterator<Item = ScopeRef> {
     iter.flat_map(|i| match i {
-        ScopeOrVarRef::Scope(s) => Some(s),
-        ScopeOrVarRef::Var(_) => None,
+        ItemRef::Scope(s) => Some(s),
+        ItemRef::Var(_) => None,
     })
+}
+
+struct HierarchyItemIdRecursiveIterator<'a> {
+    hierarchy: &'a Hierarchy,
+    parent: Option<ScopeRef>,
+    current: Option<ItemRef>,
+    done: bool,
+}
+
+impl<'a> HierarchyItemIdRecursiveIterator<'a> {
+    fn new(hierarchy: &'a Hierarchy, parent: Option<ScopeRef>) -> Self {
+        Self {
+            hierarchy,
+            parent,
+            current: None,
+            done: false,
+        }
+    }
+
+    fn empty(hierarchy: &'a Hierarchy) -> Self {
+        Self {
+            hierarchy,
+            parent: None,
+            current: None,
+            done: true,
+        }
+    }
+}
+
+impl Iterator for HierarchyItemIdRecursiveIterator<'_> {
+    type Item = ItemRef;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+
+        if let Some(prev) = self.current {
+            // find next item
+            let prev = &self.hierarchy.get_item(prev);
+            if let Some(next) = prev.next() {
+                self.current = Some(find_leaf(self.hierarchy, next));
+            } else {
+                self.current = prev.parent().map(|p| p.into());
+            }
+        } else {
+            // first item
+            if let Some(pp) = self.parent {
+                self.current = Some(find_leaf(self.hierarchy, pp.into()));
+            } else {
+                self.current = self
+                    .hierarchy
+                    .first_item()
+                    .map(|i| find_leaf(self.hierarchy, i));
+            }
+            // if the child does not exist, we are done
+            self.done = self.current.is_none();
+        }
+
+        if self.current == self.parent.map(|p| p.into()) {
+            self.done = true;
+            self.current = None;
+        }
+
+        self.current
+    }
+}
+
+fn find_leaf(h: &Hierarchy, mut item: ItemRef) -> ItemRef {
+    while let Some(child) = h.get_item(item).child() {
+        item = child;
+    }
+    item
 }
 
 #[derive(Debug, PartialEq, Copy, Clone)]
@@ -825,7 +944,7 @@ struct SourceLoc {
     is_instantiation: bool,
 }
 
-#[derive(Debug, PartialEq, Copy, Clone)]
+#[derive(Debug, PartialEq, Copy, Clone, Eq, Hash)]
 #[cfg_attr(feature = "serde1", derive(serde::Serialize, serde::Deserialize))]
 pub struct EnumTypeId(NonZeroU16);
 
@@ -849,6 +968,7 @@ struct EnumType {
     mapping: Vec<(HierarchyStringId, HierarchyStringId)>,
 }
 
+#[derive(Clone)]
 #[cfg_attr(feature = "serde1", derive(serde::Serialize, serde::Deserialize))]
 pub struct Hierarchy {
     vars: Vec<Var>,
@@ -861,6 +981,7 @@ pub struct Hierarchy {
     signal_derivations: FxHashMap<SignalRef, DerivedBitVecSignal>,
 }
 
+#[derive(Clone)]
 #[cfg_attr(feature = "serde1", derive(serde::Serialize, serde::Deserialize))]
 struct HierarchyMetaData {
     timescale: Option<Timescale>,
@@ -884,24 +1005,29 @@ impl HierarchyMetaData {
 
 // public implementation
 impl Hierarchy {
-    /// Returns an iterator over all variables (at all levels).
-    pub fn all_vars(&self) -> impl Iterator<Item = &Var> + '_ {
-        self.vars.iter()
+    /// Recursively iterates over all scopes and variables in a depth first manner
+    pub fn all_items(&self) -> impl Iterator<Item = ItemRef> + '_ {
+        HierarchyItemIdRecursiveIterator::new(self, None)
     }
 
-    /// Returns an iterator over all scopes (at all levels).
-    pub fn all_scopes(&self) -> impl Iterator<Item = &Scope> + '_ {
-        self.scopes.iter()
+    /// Recursively iterates over all variables (at all levels).
+    pub fn all_vars(&self) -> impl Iterator<Item = VarRef> + '_ {
+        to_var_ref_iterator(self.all_items())
+    }
+
+    /// Recursively iterates over all scopes (at all levels).
+    pub fn all_scopes(&self) -> impl Iterator<Item = ScopeRef> + '_ {
+        to_scope_ref_iterator(self.all_items())
     }
 
     /// Retrieves the first item inside the implicit fake top scope
-    fn first_item(&self) -> Option<ScopeOrVarRef> {
+    fn first_item(&self) -> Option<ItemRef> {
         debug_assert!(self.scopes[FAKE_TOP_SCOPE.index()].next.is_none());
         self.scopes[FAKE_TOP_SCOPE.index()].child
     }
 
     /// Returns an iterator over references to all top-level scopes and variables.
-    pub fn items(&self) -> impl Iterator<Item = ScopeOrVarRef> + '_ {
+    pub fn items(&self) -> impl Iterator<Item = ItemRef> + '_ {
         HierarchyItemIdIterator::new(self, self.first_item())
     }
 
@@ -938,6 +1064,10 @@ impl Hierarchy {
             .iter()
             .enumerate()
             .flat_map(|(ii, info)| info.ref_from_index(ii))
+    }
+
+    pub fn is_derived_signal(&self, signal: SignalRef) -> bool {
+        self.signals[signal.index()].is_derived_signal()
     }
 
     pub fn date(&self) -> &str {
@@ -990,14 +1120,75 @@ impl Hierarchy {
     }
 }
 
+/// Item access.
+impl Hierarchy {
+    pub fn lookup_item_by_name(&self, name: &str) -> Option<ItemRef> {
+        lookup_item_by_name(self, self.items(), name)
+    }
+
+    pub fn lookup_item_in_scope_by_name(&self, root: ScopeRef, name: &str) -> Option<ItemRef> {
+        lookup_item_by_name(self, self[root].items(self), name)
+    }
+}
+
+/// Common implementation of name lookup
+fn lookup_item_by_name(
+    h: &Hierarchy,
+    items: impl Iterator<Item = ItemRef>,
+    suffix: &str,
+) -> Option<ItemRef> {
+    find_longest_match(h, items, suffix).and_then(|(remaining_suffix, item)| {
+        if remaining_suffix.is_empty() {
+            Some(item)
+        } else if let ItemRef::Scope(scope) = item {
+            if let Some(without_separator) = remaining_suffix.strip_prefix(SCOPE_SEPARATOR) {
+                lookup_item_by_name(h, h[scope].items(h), without_separator)
+            } else {
+                // scopes have to be an exact match
+                None
+            }
+        } else {
+            // we matched a variable, but there is a suffix
+            if remaining_suffix.contains(SCOPE_SEPARATOR) {
+                None
+            } else {
+                Some(item)
+            }
+        }
+    })
+}
+
+fn find_longest_match<'a>(
+    h: &Hierarchy,
+    items: impl Iterator<Item = ItemRef>,
+    suffix: &'a str,
+) -> Option<(&'a str, ItemRef)> {
+    let mut match_item = None;
+    let mut match_suffix = suffix;
+    let mut match_len = 0;
+    for item in items {
+        let name = item.name(h);
+        let new_match_len = name.len();
+        if new_match_len > match_len
+            && let Some(new_suffix) = suffix.strip_prefix(item.name(h))
+        {
+            if new_suffix.is_empty() {
+                return Some((new_suffix, item));
+            } else {
+                match_len = new_match_len;
+                match_item = Some(item);
+                match_suffix = new_suffix;
+            }
+        }
+    }
+    match_item.map(|i| (match_suffix, i))
+}
+
 impl Hierarchy {
     /// Retrieves the length of a signal identified by its id by looking up a
     /// variable that refers to the signal.
     pub fn get_signal_tpe(&self, signal_idx: SignalRef) -> Option<SignalEncoding> {
-        self.signals.get(signal_idx.index()).map(|s| {
-            debug_assert_eq!(signal_idx.is_derived_signal(), s.is_derived_signal());
-            (*s).into()
-        })
+        self.signals.get(signal_idx.index()).map(|s| (*s).into())
     }
 
     pub fn get_derived_signal(&self, signal_idx: SignalRef) -> Option<&DerivedBitVecSignal> {
@@ -1031,10 +1222,10 @@ impl Hierarchy {
         (name, mapping)
     }
 
-    fn get_item(&self, id: ScopeOrVarRef) -> ScopeOrVar<'_> {
+    fn get_item(&self, id: ItemRef) -> Item<'_> {
         match id {
-            ScopeOrVarRef::Scope(id) => ScopeOrVar::Scope(&self[id]),
-            ScopeOrVarRef::Var(id) => ScopeOrVar::Var(&self[id]),
+            ItemRef::Scope(id) => Item::Scope(&self[id]),
+            ItemRef::Var(id) => Item::Var(&self[id]),
         }
     }
 }
@@ -1077,7 +1268,7 @@ impl Index<HierarchyStringId> for Hierarchy {
 
 struct ScopeStackEntry {
     scope_id: usize,
-    last_child: Option<ScopeOrVarRef>,
+    last_child: Option<ItemRef>,
     /// indicates that this scope is being flattened and all operations should be done on the parent instead
     flattened: bool,
 }
@@ -1159,11 +1350,20 @@ impl HierarchyBuilder {
         self.enums.shrink_to_fit();
         self.signals.shrink_to_fit();
         self.signal_derivations.shrink_to_fit();
-        debug_assert!(
-            self.signal_derivations
-                .keys()
-                .all(|r| r.is_derived_signal())
-        );
+        #[cfg(debug_assertions)]
+        {
+            for (ii, info) in self.signals.iter().enumerate() {
+                if !info.is_none() {
+                    let signal = info.ref_from_index(ii).unwrap();
+                    if info.is_derived_signal() {
+                        debug_assert!(self.signal_derivations.contains_key(&signal));
+                    } else {
+                        debug_assert!(!self.signal_derivations.contains_key(&signal));
+                    }
+                }
+            }
+        }
+
         Hierarchy {
             vars: self.vars,
             scopes: self.scopes,
@@ -1190,7 +1390,7 @@ impl HierarchyBuilder {
         for (var, signal) in var_to_derived {
             let signal_enc = signal.output_encoding();
             let signal_ref = *signal_to_ref.entry(signal).or_insert_with(|| {
-                let r = SignalRef::derived_from_index(self.signals.len()).unwrap();
+                let r = SignalRef::from_index(self.signals.len()).unwrap();
                 self.signals.push(SignalInfo::derived(signal_enc));
                 r
             });
@@ -1245,17 +1445,17 @@ impl HierarchyBuilder {
     }
 
     /// adds a variable or scope to the hierarchy tree
-    fn add_to_hierarchy_tree(&mut self, node_id: ScopeOrVarRef) -> Option<ScopeRef> {
+    fn add_to_hierarchy_tree(&mut self, node_id: ItemRef) -> Option<ScopeRef> {
         let entry_pos = find_parent_scope(&self.scope_stack);
         let entry = &mut self.scope_stack[entry_pos];
         let parent = entry.scope_id;
         match entry.last_child {
-            Some(ScopeOrVarRef::Var(child)) => {
+            Some(ItemRef::Var(child)) => {
                 // add pointer to new node from last child
                 assert!(self.vars[child.index()].next.is_none());
                 self.vars[child.index()].next = Some(node_id);
             }
-            Some(ScopeOrVarRef::Scope(child)) => {
+            Some(ItemRef::Scope(child)) => {
                 // add pointer to new node from last child
                 assert!(self.scopes[child.index()].next.is_none());
                 self.scopes[child.index()].next = Some(node_id);
@@ -1277,7 +1477,7 @@ impl HierarchyBuilder {
         }
     }
 
-    fn get_parent_and_prev_child(&self) -> (Option<ScopeRef>, Option<ScopeOrVarRef>) {
+    fn get_parent_and_prev_child(&self) -> (Option<ScopeRef>, Option<ItemRef>) {
         let entry_pos = find_parent_scope(&self.scope_stack);
         let entry = &self.scope_stack[entry_pos];
         let parent_ref = ScopeRef::from_index(entry.scope_id).unwrap();
@@ -1301,7 +1501,7 @@ impl HierarchyBuilder {
             let mut maybe_item = self.scopes[parent.scope_id].child;
 
             while let Some(item) = maybe_item {
-                if let ScopeOrVarRef::Scope(other) = item {
+                if let ItemRef::Scope(other) = item {
                     // it is enough to compare the string id
                     // since strings get the same id iff they have the same value
                     if self.scopes[other.index()].name == name_id {
@@ -1316,14 +1516,14 @@ impl HierarchyBuilder {
         }
     }
 
-    fn get_next(&self, item: ScopeOrVarRef) -> Option<ScopeOrVarRef> {
+    fn get_next(&self, item: ItemRef) -> Option<ItemRef> {
         match item {
-            ScopeOrVarRef::Scope(scope_ref) => self.scopes[scope_ref.index()].next,
-            ScopeOrVarRef::Var(var_ref) => self.vars[var_ref.index()].next,
+            ItemRef::Scope(scope_ref) => self.scopes[scope_ref.index()].next,
+            ItemRef::Var(var_ref) => self.vars[var_ref.index()].next,
         }
     }
 
-    fn find_last_child(&self, scope: ScopeRef) -> Option<ScopeOrVarRef> {
+    fn find_last_child(&self, scope: ScopeRef) -> Option<ItemRef> {
         if let Some(mut child) = self.scopes[scope.index()].child {
             while let Some(next) = self.get_next(child) {
                 child = next;
@@ -1401,7 +1601,7 @@ impl HierarchyBuilder {
         &mut self,
         parent: Option<ScopeRef>,
         child_name: HierarchyStringId,
-        child_ref: ScopeOrVarRef,
+        child_ref: ItemRef,
     ) {
         let p = if let Some(p) = parent {
             p
@@ -1423,7 +1623,7 @@ impl HierarchyBuilder {
             debug_assert_eq!(child_count, DUPLICATE_SCOPE_HASH_TABLE_THRESHOLD + 1);
             debug_assert!(self.scope_dedup_tables.contains_key(&p));
             // insert new name
-            if let ScopeOrVarRef::Scope(child_scope_ref) = child_ref {
+            if let ItemRef::Scope(child_scope_ref) = child_ref {
                 self.scope_dedup_tables
                     .get_mut(&p)
                     .unwrap()
@@ -1437,7 +1637,7 @@ impl HierarchyBuilder {
         let mut maybe_item = self.scopes[parent.index()].child;
         let mut out = FxHashMap::default();
         while let Some(item) = maybe_item {
-            if let ScopeOrVarRef::Scope(child_scope) = item {
+            if let ItemRef::Scope(child_scope) = item {
                 let scope = &self.scopes[child_scope.index()];
                 out.insert(scope.name, child_scope);
             }
@@ -1472,7 +1672,7 @@ impl HierarchyBuilder {
             && index.width() == width
         {
             // lookup previous item
-            if let (Some(parent), Some(ScopeOrVarRef::Var(prev_var_ref))) =
+            if let (Some(parent), Some(ItemRef::Var(prev_var_ref))) =
                 self.get_parent_and_prev_child()
             {
                 // for unpacked arrays, we specifically do _not_ want to merge entries into a single
@@ -1566,10 +1766,13 @@ impl HierarchyBuilder {
             if parent.is_array() {
                 let name = &self.strings[name_id.index()];
                 let parent_name = &self.strings[parent.name.index()];
-                let n1 = if let Some(suffix) = name.strip_prefix(parent_name) {
-                    suffix
-                } else {
-                    name
+                // An empty suffix names a 1-bit element (`v_arru[2]` below `v_arru`), but not an
+                // inner index that equals its parent's (`[0]` below `[0]`, issue #153).
+                let is_element =
+                    parent.is_unpacked_array() && index.is_some_and(|ii| ii.width() == 1);
+                let n1 = match name.strip_prefix(parent_name) {
+                    Some(suffix) if !suffix.is_empty() || is_element => suffix,
+                    _ => name,
                 };
 
                 // remove array scopes if they already exist
@@ -1592,10 +1795,7 @@ impl HierarchyBuilder {
                 }
 
                 // for unpacked array elements, the "index" is most likely the actual array index instead of a bit index
-                if parent.is_unpacked_array()
-                    && let Some(index) = index
-                    && index.width() == 1
-                {
+                if is_element && let Some(index) = index {
                     let new_name = format!("{n1}[{}]", index.lsb());
                     let new_name_id = self.add_string(new_name.into());
                     return (new_name_id, None);
@@ -1749,14 +1949,6 @@ impl HierarchyBuilder {
         lsb: u32,
         sliced_signal: SignalRef,
     ) {
-        debug_assert!(
-            !sliced_signal.is_derived_signal(),
-            "we can only slice a signal that actually exists, not a derived signal!"
-        );
-        debug_assert!(
-            signal_ref.is_derived_signal(),
-            "the signal that is derived from a slice needs to be marked as such"
-        );
         debug_assert!(msb >= lsb);
         debug_assert!(!self.signal_derivations.contains_key(&signal_ref));
         let info = self.signals[sliced_signal.index()];
@@ -1766,6 +1958,14 @@ impl HierarchyBuilder {
                 signal_ref,
                 DerivedBitVecSignal::new_slice(sliced_signal, msb, lsb),
             );
+            if let Some(info) = self.signals.get_mut(signal_ref.index()) {
+                if let SignalEncoding::BitVector(width) = (*info).into() {
+                    debug_assert_eq!(width, msb - lsb + 1);
+                    info.kind = SignalKind::Derived;
+                } else {
+                    unreachable!("The result of a slice must be a bit-vector!");
+                }
+            }
         } else {
             unreachable!("Can only slice non-zero-width bit-vectors.")
         }
@@ -1792,6 +1992,158 @@ fn find_parent_scope(scope_stack: &[ScopeStackEntry]) -> usize {
     }
 }
 
+/// Allows construction of a [[Hierarchy]]
+/// Note: this struct wraps a more powerful internal version in order to provide a simpler API.
+pub struct PublicHierarchyBuilder {
+    b: HierarchyBuilder,
+    enum_info: FxHashMap<EnumTypeId, EnumInfo>,
+}
+
+#[derive(Debug, Clone)]
+struct EnumInfo {
+    from_len: Option<u32>,
+    from_states: Option<States>,
+}
+
+impl Default for PublicHierarchyBuilder {
+    fn default() -> Self {
+        let b = HierarchyBuilder::new(FileFormat::Unknown);
+        Self {
+            b,
+            enum_info: FxHashMap::default(),
+        }
+    }
+}
+
+impl PublicHierarchyBuilder {
+    pub fn new(timescale: Timescale, version: Option<&str>, date: Option<&str>) -> Self {
+        let mut out = Self::default();
+        out.b.set_timescale(timescale);
+        let version = version
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("wellen {}", VERSION));
+        out.b.set_version(version);
+        if let Some(date) = date {
+            out.b.set_date(date.into());
+        }
+        out
+    }
+
+    pub fn push_scope(&mut self, name: &str, tpe: ScopeType, tpe_name: Option<&str>) {
+        let name_id = self.b.add_string(name.into());
+        let component = tpe_name.map(|n| self.b.add_string(n.into()));
+        self.b
+            .add_scope(name_id, component, tpe, None, None, None, false);
+    }
+
+    pub fn pop_scope(&mut self) {
+        self.b.pop_scope();
+    }
+
+    pub fn new_signal(&mut self, enc: SignalEncoding) -> SignalRef {
+        let signal = SignalRef::from_index(self.b.signals.len()).unwrap();
+        self.b.set_encoding_for_ground_signal(signal, enc);
+        signal
+    }
+
+    pub fn declare_enum<'a>(
+        &'a mut self,
+        name: &'a str,
+        map: impl Iterator<Item = (&'a str, &'a str)>,
+    ) -> EnumTypeId {
+        let name_id = self.b.add_string(name.into());
+        let mut from_len = None;
+        let mut from_states = None;
+        let map = map
+            .enumerate()
+            .map(|(ii, (from, to))| {
+                if ii == 0 {
+                    from_len = Some(from.len() as u32);
+                    from_states = States::from_ascii(from.as_bytes());
+                } else {
+                    if let Some(fl) = from_len
+                        && fl as usize != from.len()
+                    {
+                        from_len = None;
+                    }
+                    if let Some(st) = from_states
+                        && Some(st) != States::from_ascii(from.as_bytes())
+                    {
+                        from_states = None;
+                    }
+                }
+
+                (self.b.add_string(from.into()), self.b.add_string(to.into()))
+            })
+            .collect();
+        let enum_id = self.b.add_enum_type(name_id, map);
+        self.enum_info.insert(
+            enum_id,
+            EnumInfo {
+                from_len,
+                from_states,
+            },
+        );
+        enum_id
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_var(
+        &mut self,
+        name: &str,
+        tpe: VarType,
+        dir: VarDirection,
+        tpe_name: Option<&str>,
+        index: Option<VarIndex>,
+        enum_tpe: Option<EnumTypeId>,
+        signal: SignalRef,
+    ) {
+        let name_id = self.b.add_string(name.into());
+        let enc: SignalEncoding = self.b.signals[signal.index()].into();
+        if let Some(index) = index {
+            assert_eq!(
+                index.width(),
+                enc.length()
+                    .expect("only bit-vector values should have an index"),
+                "index width does not match the width of the underlying data"
+            )
+        }
+        let vhdl_type_name = tpe_name.map(|n| self.b.add_string(n.into()));
+
+        // validate enum
+        if let Some(enum_t) = enum_tpe {
+            let info = &self.enum_info.get(&enum_t).expect("unknown enum type id!");
+            match enc {
+                SignalEncoding::String => {} // string is always ok
+                SignalEncoding::Real => {
+                    panic!("The signal is a real (float!). Cannot match with an enum.")
+                }
+                SignalEncoding::BitVector(len) => {
+                    let expected_len = info.from_len.expect(
+                        "enums that translate bit vectors need to have fixed-length `from` values",
+                    );
+                    let _ = info.from_states.expect("enums that translate bit vectors may only use any of the 9-state characters in their from values");
+                    assert_eq!(expected_len, len);
+                }
+            }
+        }
+        self.b.add_var(
+            name_id,
+            tpe,
+            enc,
+            dir,
+            index,
+            signal,
+            enum_tpe,
+            vhdl_type_name,
+        );
+    }
+
+    pub fn finish(self) -> Hierarchy {
+        self.b.finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1799,7 +2151,7 @@ mod tests {
     #[test]
     fn test_sizes() {
         // unfortunately this one is pretty big
-        assert_eq!(std::mem::size_of::<ScopeOrVarRef>(), 8);
+        assert_eq!(std::mem::size_of::<ItemRef>(), 8);
 
         // 4 byte length + tag + padding
         assert_eq!(std::mem::size_of::<SignalEncoding>(), 8);
@@ -1828,7 +2180,7 @@ mod tests {
                 + std::mem::size_of::<Option<EnumTypeId>>() // enum type
                 + std::mem::size_of::<HierarchyStringId>()  // VHDL type name
                 + std::mem::size_of::<Option<ScopeRef>>()   // parent
-                + std::mem::size_of::<ScopeOrVarRef>() // next
+                + std::mem::size_of::<ItemRef>() // next
         );
         // currently this all comes out to 40 bytes (~= 5x 64-bit pointers)
         assert_eq!(std::mem::size_of::<Var>(), 40);
@@ -1842,9 +2194,9 @@ mod tests {
                 + 1 // packed info
                 + 4 // source info
                 + 4 // source info
-                + std::mem::size_of::<ScopeOrVarRef>() // child
+                + std::mem::size_of::<ItemRef>() // child
                 + std::mem::size_of::<ScopeRef>() // parent
-                + std::mem::size_of::<ScopeOrVarRef>() // next
+                + std::mem::size_of::<ItemRef>() // next
                 + 2 // padding
         );
         // currently this all comes out to 40 bytes (= 5x 64-bit pointers)
@@ -1861,5 +2213,95 @@ mod tests {
         let index = VarIndex::new(msb, lsb);
         assert_eq!(index.lsb(), lsb);
         assert_eq!(index.msb(), msb);
+    }
+
+    fn build_test_hierarchy() -> Hierarchy {
+        let mut b = HierarchyBuilder::new(FileFormat::Ghw);
+        let s1 = b.add_string("s1".into());
+        let s2 = b.add_string("s2".into());
+        let v1 = b.add_string("v1".into());
+        let v2 = b.add_string("v2".into());
+        let v3 = b.add_string("v3".into());
+        b.add_var(
+            v1,
+            VarType::Bit,
+            SignalEncoding::BitVector(1),
+            VarDirection::InOut,
+            None,
+            SignalRef::from_index(1).unwrap(),
+            None,
+            None,
+        );
+        b.add_scope(s1, None, ScopeType::Struct, None, None, None, false);
+        b.add_var(
+            v1,
+            VarType::Bit,
+            SignalEncoding::BitVector(1),
+            VarDirection::InOut,
+            None,
+            SignalRef::from_index(1).unwrap(),
+            None,
+            None,
+        );
+        b.add_scope(s2, None, ScopeType::Struct, None, None, None, false);
+        b.add_var(
+            v2,
+            VarType::Bit,
+            SignalEncoding::BitVector(1),
+            VarDirection::InOut,
+            None,
+            SignalRef::from_index(1).unwrap(),
+            None,
+            None,
+        );
+        b.pop_scope();
+        b.add_var(
+            v3,
+            VarType::Bit,
+            SignalEncoding::BitVector(1),
+            VarDirection::InOut,
+            None,
+            SignalRef::from_index(1).unwrap(),
+            None,
+            None,
+        );
+        b.pop_scope();
+        b.finish()
+    }
+
+    #[test]
+    fn test_depth_first_iterator() {
+        let h = build_test_hierarchy();
+
+        let names: Vec<_> = h
+            .all_items()
+            .map(|i| h.get_item(i).name(&h).to_string())
+            .collect();
+        assert_eq!(names, ["v1", "v1", "v2", "s2", "v3", "s1"]);
+
+        let s2_ref: ScopeRef = h.lookup_item_by_name("s1.s2").unwrap().try_into().unwrap();
+        let s2_names: Vec<_> = h[s2_ref]
+            .all_items(&h)
+            .map(|i| h.get_item(i).name(&h).to_string())
+            .collect();
+        assert_eq!(s2_names, ["v2"]);
+    }
+
+    #[test]
+    fn test_lookup_item_by_name() {
+        let h = build_test_hierarchy();
+        assert!(h.lookup_item_by_name("s1.s2").is_some());
+        assert!(h.lookup_item_by_name("s1.s2.v2").is_some());
+        let v2: VarRef = h
+            .lookup_item_by_name("s1.s2.v2")
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert_eq!(h[v2].full_name(&h), "s1.s2.v2");
+        // for variables, we allow partial matches as long as there is not remaining separator
+        assert!(h.lookup_item_by_name("s1.s2.v2 [1:1]").is_some());
+        assert!(h.lookup_item_by_name("s1.s2.v2.x").is_none());
+        // for scopes, partial matches are not allowed
+        assert!(h.lookup_item_by_name("s1.s2 [1:1]").is_none());
     }
 }

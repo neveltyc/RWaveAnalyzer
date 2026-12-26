@@ -16,10 +16,20 @@ based on [Keep a Changelog](https://keepachangelog.com/); this project uses
   (`*data` finds `data[7:0]`).
 - `-o` lifts the default 500-row limit; an explicit `--limit` still applies.
 - `list` header counts signals and alias paths apart.
+- Vendored wellen 0.23.0 → 0.25.7 and fst-reader 0.16.6 → 0.17.1; the local
+  patches are listed in `vendor/PATCHES.md`.
 - Text `list --verbose` rows end in `id=`, so alias rows group by signal.
 - README, `--help` and SKILL.md trimmed to usage; output details live in `docs/JSON.md`.
 
 ### Fixed
+- A bus dumped one bit per `$var` read wrong values, lost changes or panicked
+  when it started after another signal, or when its bits started at different
+  times. Bits not dumped yet read as x.
+- An FST real whose bytes are all ASCII `0`/`1` no longer panics.
+- An FST bit vector that is not stored as a bit string (a real parameter
+  written as raw f64 bytes) reads as x instead of panicking.
+- Verilator 2-D unpacked array elements with equal indices keep their names
+  (`grid.[0].[0]`, not `grid.[0].grid.[0].`).
 - `snapshot`/`compare` note an `--at` past the last event.
 - A name with no match suggests `list --filter`.
 

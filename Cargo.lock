@@ -260,7 +260,7 @@ checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
 
 [[package]]
 name = "fst-reader"
-version = "0.16.6"
+version = "0.17.1"
 dependencies = [
  "lz4_flex",
  "miniz_oxide",
@@ -1050,7 +1050,7 @@ dependencies = [
 
 [[package]]
 name = "wellen"
-version = "0.23.0"
+version = "0.25.7"
 dependencies = [
  "bytesize",
  "clap",

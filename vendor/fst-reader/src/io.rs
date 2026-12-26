@@ -74,6 +74,22 @@ pub enum ReaderError {
 
 pub type ReadResult<T> = Result<T, ReaderError>;
 
+#[derive(Debug, Error)]
+pub enum ReadSignalsError<E = ()> {
+    #[error("Failed to read FST file.")]
+    ReadError(#[from] ReaderError),
+    #[error("The callback failed.")]
+    CallbackError(E),
+}
+
+impl<E> From<std::io::Error> for ReadSignalsError<E> {
+    fn from(value: std::io::Error) -> Self {
+        Self::ReadError(value.into())
+    }
+}
+
+pub type ReadSignalsResult<E> = Result<(), ReadSignalsError<E>>;
+
 #[cfg(test)]
 pub type WriteResult<T> = Result<T, ReaderError>;
 
@@ -95,20 +111,32 @@ pub(crate) fn read_variant_u32(input: &mut impl Read) -> ReadResult<(u32, u32)> 
     Err(ReaderError::Leb128(32))
 }
 
+/// Fast-path LEB128 signed i64 decoder operating directly on a `&[u8]` slice.
+/// Avoids `Read` trait dispatch and specialises the 1- and 2-byte cases which
+/// cover the vast majority of FST chain entries (small delta offsets and aliases).
 #[inline]
-pub(crate) fn read_variant_i64(input: &mut impl Read) -> ReadResult<i64> {
-    let mut byte = [0u8; 1];
+fn read_variant_i64(bytes: &mut &[u8]) -> ReadResult<i64> {
+    let b0 = bytes[0];
+    if b0 & 0x80 == 0 {
+        *bytes = &bytes[1..];
+        let v = (b0 & 0x7f) as i64;
+        return Ok(if b0 & 0x40 != 0 { v | (!0i64 << 7) } else { v });
+    }
+    let b1 = bytes[1]; // valid: continuation bit means at least one more byte exists
+    if b1 & 0x80 == 0 {
+        *bytes = &bytes[2..];
+        let v = ((b0 & 0x7f) as i64) | (((b1 & 0x7f) as i64) << 7);
+        return Ok(if b1 & 0x40 != 0 { v | (!0i64 << 14) } else { v });
+    }
+    // 3+ bytes: rare for FST chain offsets
     let mut res = 0u64;
-    // 64bit / 7bit = ~9.1
-    for ii in 0..10 {
-        input.read_exact(&mut byte)?;
-        let value = (byte[0] & 0x7f) as u64;
+    for ii in 0..10u32 {
+        let b = bytes[0];
+        *bytes = &bytes[1..];
         let shift_by = 7 * ii;
-        res |= value << shift_by;
-        if (byte[0] & 0x80) == 0 {
-            // sign extend
-            let sign_bit_set = (byte[0] & 0x40) != 0;
-            if (shift_by + 7) < u64::BITS && sign_bit_set {
+        res |= ((b & 0x7f) as u64) << shift_by;
+        if b & 0x80 == 0 {
+            if (b & 0x40) != 0 && (shift_by + 7) < u64::BITS {
                 res |= u64::MAX << (shift_by + 7);
             }
             return Ok(res as i64);
@@ -159,7 +187,7 @@ pub(crate) fn write_variant_u64(output: &mut impl Write, mut value: u64) -> Writ
 #[inline]
 pub(crate) fn write_variant_i64(output: &mut impl Write, mut value: i64) -> WriteResult<usize> {
     // often, the value is small
-    if value <= 63 && value >= -64 {
+    if (-64..=63).contains(&value) {
         let byte = [value as u8 & 0x7f; 1];
         output.write_all(&byte)?;
         return Ok(1);
@@ -284,7 +312,7 @@ fn write_c_str_fixed_length(
     Ok(())
 }
 
-const RCV_STR: [u8; 8] = [b'x', b'z', b'h', b'u', b'w', b'l', b'-', b'?'];
+const RCV_STR: [u8; 8] = *b"xzhuwl-?";
 #[inline]
 pub(crate) fn one_bit_signal_value_to_char(vli: u32) -> u8 {
     if (vli & 1) == 0 {
@@ -1300,7 +1328,7 @@ fn delta_compress_time_table(table: &[u64]) -> WriteResult<Vec<u8>> {
 }
 #[allow(clippy::too_many_arguments)]
 #[inline]
-pub(crate) fn read_frame(
+pub(crate) fn read_frame<E>(
     input: &mut (impl Read + Seek),
     section_start: u64,
     section_length: u64,
@@ -1308,8 +1336,8 @@ pub(crate) fn read_frame(
     signal_filter: &BitMask,
     float_endian: FloatingPointEndian,
     start_time: u64,
-    callback: &mut impl FnMut(u64, FstSignalHandle, FstSignalValue),
-) -> ReadResult<()> {
+    callback: &mut impl FnMut(u64, FstSignalHandle, FstSignalValue) -> std::result::Result<(), E>,
+) -> ReadSignalsResult<E> {
     // we skip the section header (section_length, start_time, end_time, ???)
     input.seek(SeekFrom::Start(section_start + 4 * 8))?;
     let (uncompressed_length, _) = read_variant_u64(input)?;
@@ -1330,10 +1358,12 @@ pub(crate) fn read_frame(
                 len => {
                     if !signal.is_real() {
                         let value = read_bytes(&mut bytes, len as usize)?;
-                        callback(start_time, handle, FstSignalValue::String(&value));
+                        callback(start_time, handle, FstSignalValue::String(&value))
+                            .map_err(ReadSignalsError::CallbackError)?;
                     } else {
                         let value = read_f64(&mut bytes, float_endian)?;
-                        callback(start_time, handle, FstSignalValue::Real(value));
+                        callback(start_time, handle, FstSignalValue::Real(value))
+                            .map_err(ReadSignalsError::CallbackError)?;
                     }
                 }
             }
@@ -1367,19 +1397,10 @@ impl From<Vec<SignalDataLoc>> for OffsetTable {
 }
 
 impl OffsetTable {
-    pub(crate) fn iter(&self) -> OffsetTableIter<'_> {
-        OffsetTableIter {
-            table: self,
-            signal_idx: 0,
+    pub(crate) fn get_entry(&self, signal_idx: usize) -> Option<OffsetEntry> {
+        if signal_idx >= self.0.len() {
+            return None;
         }
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    fn get_entry(&self, signal_idx: usize) -> Option<OffsetEntry> {
         match &self.0[signal_idx] {
             SignalDataLoc::None => None,
             // aliases should always directly point to an offset,
@@ -1401,43 +1422,11 @@ impl OffsetTable {
     }
 }
 
-pub(crate) struct OffsetTableIter<'a> {
-    table: &'a OffsetTable,
-    signal_idx: usize,
-}
-
 #[derive(Debug)]
 pub(crate) struct OffsetEntry {
     pub(crate) signal_idx: usize,
     pub(crate) offset: u64,
     pub(crate) len: u32,
-}
-impl Iterator for OffsetTableIter<'_> {
-    type Item = OffsetEntry;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        // get the first entry which is not None
-        while self.signal_idx < self.table.0.len()
-            && matches!(self.table.0[self.signal_idx], SignalDataLoc::None)
-        {
-            self.signal_idx += 1
-        }
-
-        // did we reach the end?
-        if self.signal_idx >= self.table.0.len() {
-            return None;
-        }
-
-        // read out result
-        let res = self.table.get_entry(self.signal_idx);
-        debug_assert!(res.is_some());
-
-        // increment id for next call
-        self.signal_idx += 1;
-
-        // return result
-        res
-    }
 }
 
 fn read_value_change_alias2(
@@ -1551,7 +1540,7 @@ fn read_value_change_alias(
 
 /// Indicates the location of the signal data for the current block.
 #[derive(Debug, Copy, Clone)]
-enum SignalDataLoc {
+pub(crate) enum SignalDataLoc {
     /// The signal has no value changes in the current block.
     None,
     /// The signal has the same offset as another signal.
@@ -1615,8 +1604,9 @@ mod tests {
     fn do_test_read_write_variant_i64(value: i64) {
         let mut buf = std::io::Cursor::new(vec![0u8; 24]);
         write_variant_i64(&mut buf, value).unwrap();
-        buf.seek(SeekFrom::Start(0)).unwrap();
-        let read_value = read_variant_i64(&mut buf).unwrap();
+        let len = buf.position() as usize;
+        let inner = buf.into_inner();
+        let read_value = read_variant_i64(&mut &inner[..len]).unwrap();
         assert_eq!(read_value, value);
     }
 
@@ -1724,7 +1714,7 @@ mod tests {
         #[test]
         fn test_read_write_blackout(mut blackouts: Vec<BlackoutData>) {
             // blackout times must be in increasing order => sort
-            blackouts.sort_by(|a, b| a.time.cmp(&b.time));
+            blackouts.sort_by_key(|a| a.time);
 
             // actual test
             let max_len = blackouts.len() * 5 + 3 * 8;
@@ -1867,7 +1857,7 @@ mod tests {
     fn test_read_write_hierarchy_entry() {
         // make sure that we can write and read long attributes
         let entry = FstHierarchyEntry::Comment {
-            string: "TEST ".repeat((8000 + 4) / 5),
+            string: "TEST ".repeat(8000_usize.div_ceil(5)),
         };
         read_write_hierarchy_entry(entry);
     }

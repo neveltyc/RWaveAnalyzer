@@ -29,6 +29,7 @@
 //! synthesized values — a signal with no change at-or-before `from` stays
 //! absent, exactly as in a full decode.
 
+use std::convert::Infallible;
 use std::fs::File;
 use std::io::BufReader;
 
@@ -40,7 +41,8 @@ use super::{BitStr, RawValue, SignalTrace};
 /// `SignalEncoding` by the caller so this module stays wellen-free.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum WinKind {
-    Bits,
+    /// A bit vector of this declared width.
+    Bits(u32),
     Real,
     Str,
     Event,
@@ -132,15 +134,16 @@ impl FstWindowReader {
                 }
             }
             let Some(&s) = slot_of.get(handle.get_index()) else {
-                return;
+                return Ok(());
             };
             if s == u32::MAX {
-                return;
+                return Ok(());
             }
             let c = &mut collectors[s as usize];
             if let Some(rv) = decode(c.kind, &value) {
                 c.on_phase1(time as i64, rv, from, to, suspect_time == Some(time));
             }
+            Ok::<(), Infallible>(())
         });
         if read.is_err() {
             // A read error mid-stream leaves collectors partial; signal the
@@ -170,21 +173,22 @@ impl FstWindowReader {
             let read = self.reader.read_signals(&filter, |time, handle, value| {
                 let t = time as i64;
                 if t > from {
-                    return;
+                    return Ok(());
                 }
                 let Some(&s) = slot_of.get(handle.get_index()) else {
-                    return;
+                    return Ok(());
                 };
                 if s == u32::MAX {
-                    return;
+                    return Ok(());
                 }
                 let c = &mut collectors[s as usize];
                 if !c.demoted {
-                    return;
+                    return Ok(());
                 }
                 if let Some(rv) = decode(c.kind, &value) {
                     c.seed2 = Some((t, rv)); // ascending stream: last wins
                 }
+                Ok::<(), Infallible>(())
             });
             if read.is_err() {
                 return Vec::new();
@@ -351,22 +355,18 @@ fn values_equal(a: &RawValue, b: &RawValue) -> bool {
 }
 
 /// Canonical bit characters, mirroring wellen's ASCII round-trip
-/// (`bit_char_to_num` -> nine-state lookup): uppercase folds to lowercase,
-/// everything else unchanged. The full decode canonicalizes the same way, so
-/// both paths render identical strings.
+/// (`bit_char_to_num` -> nine-state lookup): uppercase folds to lowercase, and
+/// 0 marks a byte that is no bit character. The full decode canonicalizes the
+/// same way, so both paths render identical strings.
 const fn canon_table() -> [u8; 256] {
     let mut t = [0u8; 256];
+    let bits = b"01xzhuwl-";
     let mut i = 0;
-    while i < 256 {
-        t[i] = i as u8;
+    while i < bits.len() {
+        t[bits[i] as usize] = bits[i];
+        t[bits[i].to_ascii_uppercase() as usize] = bits[i];
         i += 1;
     }
-    t[b'X' as usize] = b'x';
-    t[b'Z' as usize] = b'z';
-    t[b'H' as usize] = b'h';
-    t[b'U' as usize] = b'u';
-    t[b'W' as usize] = b'w';
-    t[b'L' as usize] = b'l';
     t
 }
 const CANON: [u8; 256] = canon_table();
@@ -383,9 +383,17 @@ fn decode(kind: WinKind, value: &FstSignalValue<'_>) -> Option<RawValue> {
             // ISO-8859-1 byte-to-char, exactly as the full decode maps it.
             Some(RawValue::Str(bytes.iter().map(|b| *b as char).collect()))
         }
-        (WinKind::Bits, FstSignalValue::String(bytes)) => Some(RawValue::Bits(
-            BitStr::from_ascii_iter(bytes.len(), bytes.iter().map(|b| CANON[*b as usize] as char)),
-        )),
+        (WinKind::Bits(width), FstSignalValue::String(bytes)) => {
+            // Not a bit string of the declared width (a real parameter stored
+            // as raw f64 bytes): all x, as the full decode reads it.
+            let w = width as usize;
+            let valid = bytes.len() == w && bytes.iter().all(|b| CANON[*b as usize] != 0);
+            Some(RawValue::Bits(if valid {
+                BitStr::from_ascii_iter(w, bytes.iter().map(|b| CANON[*b as usize] as char))
+            } else {
+                BitStr::from_ascii_iter(w, std::iter::repeat_n('x', w))
+            }))
+        }
         _ => {
             debug_assert!(false, "FST payload contradicts declared encoding");
             None
@@ -412,7 +420,7 @@ mod tests {
 
     #[test]
     fn seed_plus_window_basic() {
-        let mut c = Collector::new(WinKind::Bits);
+        let mut c = Collector::new(WinKind::Bits(1));
         // window [10, 30]
         c.on_phase1(2, bits("0"), 10, Some(30), false);
         c.on_phase1(8, bits("1"), 10, Some(30), false); // seed: last <= 10
@@ -426,7 +434,7 @@ mod tests {
 
     #[test]
     fn duplicate_value_suppressed_like_full_decode() {
-        let mut c = Collector::new(WinKind::Bits);
+        let mut c = Collector::new(WinKind::Bits(1));
         c.on_phase1(8, bits("1"), 10, None, false);
         c.on_phase1(15, bits("1"), 10, None, false); // same value: dropped
         c.on_phase1(20, bits("0"), 10, None, false);
@@ -445,7 +453,7 @@ mod tests {
 
     #[test]
     fn seed_at_exactly_from_kept_with_true_time() {
-        let mut c = Collector::new(WinKind::Bits);
+        let mut c = Collector::new(WinKind::Bits(1));
         c.on_phase1(10, bits("1"), 10, Some(30), false);
         assert_eq!(trace(c), vec![(10, "1".into())]);
     }
@@ -454,7 +462,7 @@ mod tests {
     fn phase2_supplies_seed_and_first_window_dedup() {
         // Signal changed to "1" long before the window, then a redundant "1"
         // arrives in-window: full decode drops the redundant change.
-        let mut c = Collector::new(WinKind::Bits);
+        let mut c = Collector::new(WinKind::Bits(1));
         c.on_phase1(50, bits("1"), 40, Some(60), false); // in-window, no baseline yet
         assert!(c.needs_phase2());
         c.demoted = true;
@@ -464,7 +472,7 @@ mod tests {
 
     #[test]
     fn phase2_no_seed_means_absent_not_x() {
-        let mut c = Collector::new(WinKind::Bits);
+        let mut c = Collector::new(WinKind::Bits(1));
         c.on_phase1(50, bits("x"), 40, Some(60), false);
         assert!(c.needs_phase2());
         c.demoted = true; // phase 2 found nothing
@@ -473,12 +481,12 @@ mod tests {
 
     #[test]
     fn suspect_frame_seed_demoted_and_window_echo_dropped() {
-        let mut c = Collector::new(WinKind::Bits);
+        let mut c = Collector::new(WinKind::Bits(1));
         // Frame echo at t=8 (suspect): candidate only, not a real change.
         c.on_phase1(8, bits("1"), 10, Some(30), true);
         assert!(c.needs_phase2());
         // In-window frame echo dropped outright.
-        let mut d = Collector::new(WinKind::Bits);
+        let mut d = Collector::new(WinKind::Bits(1));
         d.on_phase1(12, bits("1"), 10, Some(30), true);
         d.demoted = true;
         assert_eq!(trace(d), Vec::<(i64, String)>::new());
@@ -496,12 +504,16 @@ mod tests {
 
     #[test]
     fn canonicalization_folds_case() {
-        let v = decode(
-            WinKind::Bits,
-            &FstSignalValue::String(b"1X0Z"),
-        )
-        .unwrap();
+        let v = decode(WinKind::Bits(4), &FstSignalValue::String(b"1X0Z")).unwrap();
         assert_eq!(v.raw_str(), "1x0z");
+    }
+
+    #[test]
+    fn bits_of_another_width_or_alphabet_are_x() {
+        for bytes in [&b"10"[..], b"10101", b"10?1", b"\x00\x01\xff@"] {
+            let v = decode(WinKind::Bits(4), &FstSignalValue::String(bytes)).unwrap();
+            assert_eq!(v.raw_str(), "xxxx", "{bytes:?}");
+        }
     }
 
     #[test]

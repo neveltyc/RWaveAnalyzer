@@ -28,7 +28,7 @@ wlf = []
 fsdb = []
 
 [dependencies]
-# Waveform parsing front-end: vendored under vendor/wellen, pinned to 0.23.0.
+# Waveform parsing front-end: vendored under vendor/wellen, pinned to 0.25.7.
 wellen = { path = "../../vendor/wellen" }
 # Direct FST access for the windowed (seek-by-time) decode path; same vendored
 # copy wellen itself parses with, so both paths read identical bytes.

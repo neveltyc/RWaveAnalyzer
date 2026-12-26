@@ -403,6 +403,7 @@ fn load_signal_strings(
 /// A block that contains all value changes in a certain time segment.
 /// Note that while in FST blocks can be skipped, here we only use blocks
 /// in order to combine data from different threads and to compress partial data.
+#[derive(Clone)]
 struct Block {
     start_time: Time,
     time_table: Vec<Time>,
@@ -455,6 +456,7 @@ impl SignalDataOffset {
 }
 
 /// Encodes value and time changes into a compressed in-memory representation.
+#[derive(Clone)]
 pub struct Encoder {
     /// Time table under construction
     time_table: Vec<Time>,
@@ -883,7 +885,12 @@ impl SignalEncoder {
                         // write time delta + num-states meta-data
                         let time_and_meta = u64::from(time_idx_delta) << 2 | (states as u64);
                         leb128::write::unsigned(&mut self.data, time_and_meta).unwrap();
-                        write_n_state_from_ascii(states, &data_to_write, &mut self.data, None);
+                        write_n_state_from_ascii(
+                            states,
+                            &data_to_write,
+                            |data| self.data.push(data),
+                            None,
+                        );
                     }
                 }
             }
@@ -987,7 +994,7 @@ fn compress_state_representation(value: BitVecRef, out_states: States, out: &mut
 pub fn write_n_state_from_ascii(
     states: States,
     value: &[u8],
-    data: &mut Vec<u8>,
+    mut data_push: impl FnMut(u8),
     meta_data: Option<u8>,
 ) {
     let states_bits = states.bits();
@@ -1011,9 +1018,39 @@ pub fn write_n_state_from_ascii(
                     working_byte |= meta_data;
                 }
             }
-            data.push(working_byte);
+            data_push(working_byte);
             working_byte = 0;
         }
+    }
+}
+
+/// Allows construction of a [[SignalSource]]
+/// Note: this struct wraps a more powerful internal version in order to provide a simpler API.
+pub struct PublicEncoder {
+    e: Encoder,
+}
+
+impl PublicEncoder {
+    pub fn new(h: &Hierarchy) -> Self {
+        let e = Encoder::new(h);
+        Self { e }
+    }
+
+    pub fn time_change(&mut self, time: u64) {
+        self.e.time_change(time);
+    }
+
+    pub fn vcd_value_change(&mut self, signal: SignalRef, value: &[u8]) {
+        self.e.vcd_value_change(signal.index() as u64, value);
+    }
+
+    pub fn snapshot(&self) -> (SignalSource, TimeTable) {
+        let snapshot = self.e.clone();
+        snapshot.finish()
+    }
+
+    pub fn finish(self) -> (SignalSource, TimeTable) {
+        self.e.finish()
     }
 }
 
@@ -1096,7 +1133,7 @@ mod tests {
         if is_two_state {
             assert_eq!(identified_state, States::Two);
         }
-        write_n_state_from_ascii(States::Four, value, &mut out, None);
+        write_n_state_from_ascii(States::Four, value, |data| out.push(data), None);
         match expected {
             None => {}
             Some(expect) => {
@@ -1109,7 +1146,7 @@ mod tests {
 
     fn convert_to_bits(states: States, chars: &str) -> Vec<u8> {
         let mut out = Vec::new();
-        write_n_state_from_ascii(states, chars.as_bytes(), &mut out, None);
+        write_n_state_from_ascii(states, chars.as_bytes(), |data| out.push(data), None);
         out
     }
 
